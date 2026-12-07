@@ -11,6 +11,18 @@ on:
         description: Test quiet failure handling without fetching or publishing
         type: boolean
         default: false
+      manual_citations:
+        description: Optional manual total citations (use with manual_hindex when bypassing remote fetch)
+        type: string
+        default: ''
+      manual_hindex:
+        description: Optional manual h-index (use with manual_citations)
+        type: string
+        default: ''
+      manual_i10index:
+        description: Optional manual i10-index (defaults to 0 when manual mode is used)
+        type: string
+        default: ''
   schedule:
     # Daily at 16:17 Asia/Shanghai; avoid the busiest top-of-hour queue.
     - cron: '17 8 * * *'
@@ -47,13 +59,26 @@ jobs:
         timeout-minutes: 2
         env:
           GOOGLE_SCHOLAR_ID: ${{ secrets.GOOGLE_SCHOLAR_ID }}
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
           SIMULATE_FAILURE: ${{ inputs.simulate_failure }}
+          MANUAL_CITATIONS: ${{ inputs.manual_citations }}
+          MANUAL_HINDEX: ${{ inputs.manual_hindex }}
+          MANUAL_I10INDEX: ${{ inputs.manual_i10index }}
         run: |
           if [ "$SIMULATE_FAILURE" = 'true' ]; then
             echo 'Simulated fetch failure: verifying quiet handling and publication guard.'
             exit 1
           fi
-          python -u google_scholar_crawler/main.py --output-dir "$RUNNER_TEMP/scholar-results"
+          if [ -n "$MANUAL_CITATIONS" ] || [ -n "$MANUAL_HINDEX" ]; then
+            python -u google_scholar_crawler/main.py \
+              --output-dir "$RUNNER_TEMP/scholar-results" \
+              --manual \
+              --citedby "$MANUAL_CITATIONS" \
+              --hindex "$MANUAL_HINDEX" \
+              --i10index "${MANUAL_I10INDEX:-0}"
+          else
+            python -u google_scholar_crawler/main.py --output-dir "$RUNNER_TEMP/scholar-results"
+          fi
       - name: Record successful metrics
         env:
           RESULTS_FILE: ${{ runner.temp }}/scholar-results/gs_data.json
@@ -63,7 +88,12 @@ jobs:
           from pathlib import Path
           data = json.loads(Path(os.environ['RESULTS_FILE']).read_text())
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
-              summary.write(f"Google Scholar fetched successfully.\n\nCitations: {data['citedby']}\n\nH-index: {data['hindex']}\n\nUpdated: {data['updated']}\n")
+              summary.write(
+                  f"Google Scholar metrics prepared successfully ({data.get('source', 'unknown')}).\n\n"
+                  f"Citations: {data['citedby']}\n\n"
+                  f"H-index: {data['hindex']}\n\n"
+                  f"Updated: {data['updated']}\n"
+              )
           PY
       - name: Save validated results
         uses: actions/upload-artifact@v4

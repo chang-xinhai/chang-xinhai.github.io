@@ -6,7 +6,36 @@ import unittest
 from unittest.mock import Mock, patch
 
 import requests
-from main import ScholarError, fetch_profile, main, parse_profile, write_results
+from main import (
+    ScholarError,
+    build_manual_profile,
+    fetch_profile,
+    fetch_profile_serpapi,
+    main,
+    parse_profile,
+    parse_serpapi_profile,
+    write_results,
+)
+
+
+def serpapi_payload(citations=(120, 118), h_index=(6, 6), i10_index=(3, 3), year='2021'):
+    return {
+        "search_metadata": {"status": "Success"},
+        "author": {"name": "Xinhai Chang"},
+        "cited_by": {
+            "table": [
+                {"citations": {"all": citations[0], f"since_{year}": citations[1]}},
+                {"h_index": {"all": h_index[0], f"since_{year}": h_index[1]}},
+                {"i10_index": {"all": i10_index[0], f"since_{year}": i10_index[1]}},
+            ]
+        },
+    }
+
+
+def json_response(payload=None, status=200):
+    resp = Mock(status_code=status)
+    resp.json.return_value = payload if payload is not None else serpapi_payload()
+    return resp
 
 
 def profile(values=(62, 62, 5, 5, 1, 1)):
@@ -91,11 +120,74 @@ class ProfileTests(unittest.TestCase):
             path = Path(directory)/'gs_data.json'
             old = '{"citedby":60,"hindex":4,"updated":"2026-09-22"}'
             path.write_text(old)
-            with patch.dict('os.environ', {'GOOGLE_SCHOLAR_ID': 'test'}), \
+            with patch.dict('os.environ', {'GOOGLE_SCHOLAR_ID': 'test'}, clear=True), \
                  patch('sys.argv', ['main.py', '--output-dir', directory]), \
                  patch('main.fetch_profile', side_effect=ScholarError('blocked')):
                 self.assertEqual(main(), 1)
             self.assertEqual(path.read_text(), old)
+
+    def test_serpapi_parser_handles_dynamic_since_year(self):
+        data = parse_serpapi_profile(serpapi_payload(citations=(128, 125), h_index=(6, 5), i10_index=(3, 2), year='2022'), 'test')
+        self.assertEqual(data['name'], 'Xinhai Chang')
+        self.assertEqual((data['citedby'], data['citedby5y']), (128, 125))
+        self.assertEqual((data['hindex'], data['hindex5y']), (6, 5))
+        self.assertEqual((data['i10index'], data['i10index5y']), (3, 2))
+        self.assertEqual(data['source'], 'serpapi-google-scholar')
+
+    def test_serpapi_parser_rejects_errors_and_incomplete_payloads(self):
+        bad_payloads = [
+            {"error": "Invalid API key"},
+            {"author": {"name": ""}, "cited_by": {"table": []}},
+            {"author": {"name": "Xinhai Chang"}, "cited_by": {"table": [{"citations": {"all": 10}}]}},
+            serpapi_payload(citations=('bad', 10)),
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload), self.assertRaises(ScholarError):
+                parse_serpapi_profile(payload, 'test')
+
+    def test_serpapi_fetch_uses_expected_params_and_fails_fast_on_401_429(self):
+        client = Mock()
+        client.get.return_value = json_response()
+        data = fetch_profile_serpapi('NVxBzq4AAAAJ', 'secret-key', client)
+        self.assertEqual(client.get.call_count, 1)
+        self.assertEqual(client.get.call_args.kwargs['params']['engine'], 'google_scholar_author')
+        self.assertEqual(client.get.call_args.kwargs['params']['author_id'], 'NVxBzq4AAAAJ')
+        self.assertEqual(data['citedby'], 120)
+        self.assertIn('updated', data)
+
+        for code in (401, 429):
+            bad_client = Mock()
+            bad_client.get.return_value = json_response(status=code)
+            with self.assertRaisesRegex(ScholarError, str(code)):
+                fetch_profile_serpapi('NVxBzq4AAAAJ', 'secret-key', bad_client)
+            self.assertEqual(bad_client.get.call_count, 1)
+
+    def test_main_prefers_serpapi_when_api_key_present(self):
+        with tempfile.TemporaryDirectory() as directory:
+            expected = dict(parse_serpapi_profile(serpapi_payload(), 'test'), updated='2026-12-07T00:00:00+00:00')
+            with patch.dict('os.environ', {'GOOGLE_SCHOLAR_ID': 'test', 'SERPAPI_API_KEY': 'k'}, clear=True), \
+                 patch('sys.argv', ['main.py', '--output-dir', directory]), \
+                 patch('main.fetch_profile_serpapi', return_value=expected) as mock_serp, \
+                 patch('main.fetch_profile') as mock_direct:
+                self.assertEqual(main(), 0)
+            mock_serp.assert_called_once_with('test', 'k')
+            mock_direct.assert_not_called()
+            saved = json.loads((Path(directory)/'gs_data.json').read_text())
+            self.assertEqual(saved['citedby'], 120)
+
+    def test_manual_mode_writes_validated_metrics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict('os.environ', {'GOOGLE_SCHOLAR_ID': 'test'}, clear=True), \
+                 patch('sys.argv', ['main.py', '--output-dir', directory, '--manual',
+                                    '--citedby', '105', '--hindex', '6', '--i10index', '2']):
+                self.assertEqual(main(), 0)
+            saved = json.loads((Path(directory)/'gs_data.json').read_text())
+            self.assertEqual((saved['citedby'], saved['hindex'], saved['i10index']), (105, 6, 2))
+            self.assertEqual(saved['source'], 'google-scholar-manual')
+            self.assertIn('updated', saved)
+
+        with self.assertRaises(ScholarError):
+            build_manual_profile('test', citedby='-1', hindex='5')
 
 
 if __name__ == '__main__':
